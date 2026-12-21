@@ -1,15 +1,10 @@
-"""Tushare Pro 官方 HTTP 客户端 (纯 httpx, 无 SDK 依赖)。
-
-Tushare 的响应形态是列数组: {"code":0,"data":{"fields":[...],"items":[[...]]}}
-本层负责把它转成 list[dict] (宿主的 extract_rows 只认 dict / list[dict])。
-"""
-
+"""Tushare Pro 官方 HTTP 客户端 (纯 httpx, 无 SDK 依赖)."""
 from __future__ import annotations
 
-import time
 from typing import Any
 
 import httpx
+import polars as pl
 
 API_URL = "https://api.tushare.pro"
 
@@ -19,20 +14,21 @@ class TushareError(RuntimeError):
 
 
 class TushareClient:
-    def __init__(self, token: str, timeout: float = 20.0, interval: float = 0.35) -> None:
+    def __init__(self, token: str, timeout: float = 20.0) -> None:
         if not token:
             raise TushareError("未配置 Tushare Token")
         self._token = token
-        self._interval = interval
-        self._client = httpx.Client(timeout=timeout, follow_redirects=True,
-                                   headers={"Content-Type": "application/json",
-                                            "User-Agent": "tick-stock-panel/tushare-plugin"})
+        self._client = httpx.Client(
+            timeout=timeout,
+            follow_redirects=True,
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "tick-stock-panel/tushare-plugin",
+            },
+        )
 
-    def call(self, api_name: str, params: dict[str, Any] | None = None,
-             fields: str = "") -> list[dict[str, Any]]:
-        """调用一个接口, 返回 list[dict]。失败抛 TushareError。"""
-        payload = {"api_name": api_name, "token": self._token,
-                   "params": params or {}, "fields": fields}
+    def _post(self, api_name: str, params: dict[str, Any] | None, fields: str) -> tuple[list[str], list[list[Any]]]:
+        payload = {"api_name": api_name, "token": self._token, "params": params or {}, "fields": fields}
         try:
             resp = self._client.post(API_URL, json=payload)
             resp.raise_for_status()
@@ -42,14 +38,21 @@ class TushareClient:
             body = resp.json()
         except ValueError as exc:
             raise TushareError(f"{api_name} 响应不是 JSON") from exc
-        code = body.get("code")
-        if code != 0:
+        if body.get("code") != 0:
             msg = str(body.get("msg") or body.get("detail") or "")
-            raise TushareError(f"{api_name} 失败: code={code} {msg[:180]}")
+            raise TushareError(f"{api_name} 失败: code={body.get('code')} {msg[:180]}")
         data = body.get("data") or {}
-        cols = data.get("fields") or []
-        rows = data.get("items") or []
+        return data.get("fields") or [], data.get("items") or []
+
+    def call(self, api_name: str, params: dict[str, Any] | None = None, fields: str = "") -> list[dict[str, Any]]:
+        cols, rows = self._post(api_name, params, fields)
         return [dict(zip(cols, row)) for row in rows]
+
+    def call_frame(self, api_name: str, params: dict[str, Any] | None = None, fields: str = "") -> pl.DataFrame:
+        cols, rows = self._post(api_name, params, fields)
+        if not cols or not rows:
+            return pl.DataFrame()
+        return pl.DataFrame(rows, schema=cols, orient="row", infer_schema_length=None)
 
     def close(self) -> None:
         try:
